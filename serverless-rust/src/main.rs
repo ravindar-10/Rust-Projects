@@ -5,6 +5,7 @@ use lambda_http::{
     service_fn,
     Body,
     Request,
+    RequestExt,
     Response,
     Error,
 };
@@ -13,6 +14,25 @@ use serde_json::json;
 use uuid::Uuid;
 use models::user::User;
 use std::error::Error as StdError;
+
+fn extract_user_id(request: &Request) -> Result<String, Box<dyn StdError + Send + Sync>> {
+    // Try to get from path parameters (API Gateway)
+    if let Some(id) = request.path_parameters().first("id") {
+        return Ok(id.to_string());
+    }
+    
+    // Fallback to path extraction (local testing)
+    let id = request.uri().path()
+        .replace("/users/", "")
+        .trim()
+        .to_string();
+    
+    if id.is_empty() {
+        return Err("Missing user ID in path".into());
+    }
+    
+    Ok(id)
+}
 #[tokio::main]
 async fn main() ->Result<(),Error>{
     lambda_http::run(service_fn(handler)).await?;
@@ -150,8 +170,7 @@ async fn get_user(
     client: Client,
 ) -> Result<Response<Body>, Box<dyn StdError + Send + Sync>> {
 
-    let id = request.uri().path()
-        .replace("/users/", "");
+    let id = extract_user_id(&request)?;
 
     let result = client
         .get_item()
@@ -195,9 +214,34 @@ async fn delete_user(
     request: Request,
     client: Client,
 ) -> Result<Response<Body>, Box<dyn StdError + Send + Sync>> {
-    let id = request.uri().path()
-        .replace("/users/", "");
+    let id = extract_user_id(&request)?;
 
+    // Check if user exists first
+    let user_exists = client
+        .get_item()
+        .table_name("users")
+        .key(
+            "id",
+            aws_sdk_dynamodb::types::AttributeValue::S(id.clone()),
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            let error_msg = format!("Failed to check user {}: {:?}", id, e);
+            eprintln!("[ERROR] {}", error_msg);
+            error_msg
+        })?
+        .item
+        .is_some();
+
+    if !user_exists {
+        return Ok(Response::builder()
+            .status(404)
+            .body("User not found".into())
+            .map_err(|e| format!("Failed to build response: {}", e))?);
+    }
+
+    // Delete the user
     client
         .delete_item()
         .table_name("users")
@@ -222,8 +266,7 @@ async fn update_user(
     request: Request,
     client: Client,
 ) -> Result<Response<Body>, Box<dyn StdError + Send + Sync>> {
-    let id = request.uri().path()
-        .replace("/users/", "");
+    let id = extract_user_id(&request)?;
 
     let body_bytes = request.body();
     
